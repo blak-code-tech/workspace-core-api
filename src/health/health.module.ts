@@ -1,11 +1,12 @@
-
 import { Module } from '@nestjs/common';
 import { TerminusModule } from '@nestjs/terminus';
+import { PrismaModule } from '../prisma/prisma.module';
+import { DatabaseHealthIndicator } from './database-health.indicator';
 import { HealthController } from './health.controller';
-import { HttpModule } from '@nestjs/axios';
 
 @Module({
-    imports: [TerminusModule, HttpModule],
-    controllers: [HealthController]
+  imports: [TerminusModule, PrismaModule],
+  controllers: [HealthController],
+  providers: [DatabaseHealthIndicator],
 })
-export class HealthModule { }
+export class HealthModule {}

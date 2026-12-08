@@ -1,308 +1,53 @@
-# Audit Logs API Documentation
+# Audit events
 
-## Overview
+Audit events give users access to their activity history and platform administrators access to broader activity records. Use the Bearer access token on every audit route.
 
-The Audit Logs system automatically tracks all user actions across the workspace API, including authentication, team management, project management, and document operations.
+| Route                          | Access                                             | Inputs                                                                                            |
+| ------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `GET /audit-logs/user/:userId` | The named user, platform `ADMIN`, or `SUPER_ADMIN` | Path user ID and optional filters                                                                 |
+| `GET /audit-logs`              | Platform `ADMIN` or `SUPER_ADMIN`                  | Optional filters across users                                                                     |
+| `GET /audit-logs/stats`        | Platform `ADMIN` or `SUPER_ADMIN`                  | Optional `userId`, `startDate`, `endDate`                                                         |
+| `POST /audit-logs`             | Platform `ADMIN` or `SUPER_ADMIN`                  | JSON body with `userId` and `action`. Optional `entityType`, `entityId`, `ipAddress`, and `meta`. |
 
-## Tracked Actions
+List filters include `action`, `entityType`, `entityId`, `startDate`, and `endDate`. The all-user list also accepts `userId`. For date bounds use ISO 8601 timestamps with a timezone, such as `2026-01-08T00:00:00Z`. Bounds are inclusive. The lists use [cursor pagination](PAGINATION.md) with a default limit of 50. Stats returns `total` and `actionStats`, an object keyed by action.
 
-### Authentication
+## List your events
 
-- `SIGN_IN` - User signs in
-- `SIGN_UP` - User creates account
-- `SIGN_OUT` - User signs out
-- `REFRESH_TOKEN` - User refreshes authentication token
+Use a live access token from the [walkthrough](API_WALKTHROUGH.md). After creating the team, list the associated event for your account.
 
-### Team Management
+```sh
+profile=$(curl --fail-with-body --silent --show-error "$base_url/auth/profile" \
+  -H "Authorization: Bearer $access_token")
+user_id=$(printf '%s' "$profile" | jq -er '.sub')
 
-- `CREATE_TEAM` - Team is created
-- `UPDATE_TEAM` - Team details are updated
-- `DELETE_TEAM` - Team is deleted
-- `ADD_TEAM_MEMBER` - Member is added to team
-- `REMOVE_TEAM_MEMBER` - Member is removed from team
-- `UPDATE_TEAM_MEMBER_ROLE` - Team member role is changed
-
-### Project Management
-
-- `CREATE_PROJECT` - Project is created
-- `UPDATE_PROJECT` - Project details are updated
-- `DELETE_PROJECT` - Project is deleted
-- `ADD_PROJECT_MEMBER` - Member is added to project
-- `REMOVE_PROJECT_MEMBER` - Member is removed from project
-- `UPDATE_PROJECT_MEMBER_ROLE` - Project member role is changed
-
-### Document Management
-
-- `CREATE_DOCUMENT` - Document is created
-- `UPDATE_DOCUMENT` - Document is updated
-- `DELETE_DOCUMENT` - Document is deleted
-- `VIEW_DOCUMENT` - Document is viewed
-
-### User Management
-
-- `UPDATE_USER` - User profile is updated
-- `DELETE_USER` - User account is deleted
-
-## API Endpoints
-
-### 1. Create Audit Log (Admin Only)
-
-**POST** `/audit-logs`
-
-Manually create an audit log entry.
-
-**Headers:**
-
-```
-Authorization: Bearer <access_token>
+curl --fail-with-body --silent --show-error "$base_url/audit-logs/user/$user_id" \
+  -H "Authorization: Bearer $access_token" --get \
+  --data-urlencode 'action=CREATE_TEAM' --data-urlencode "entityId=$team_id"
 ```
 
-**Request Body:**
+A recorded event has `action: "CREATE_TEAM"`, `entityType: "Team"`, the team ID in `entityId`, and `meta: {"outcome":"success","httpStatus":201}`. A regular user requesting a different user's audit history receives `403`.
 
-```json
-{
-  "userId": "user-uuid",
-  "action": "CREATE_TEAM",
-  "entityType": "Team",
-  "entityId": "team-uuid",
-  "ipAddress": "192.168.1.1",
-  "meta": {
-    "teamName": "Engineering Team",
-    "additionalInfo": "any additional context"
-  }
-}
+### Administrator queries
+
+Set `admin_access_token` to a platform administrator's access token before running these examples.
+
+```sh
+curl --fail-with-body --silent --show-error "$base_url/audit-logs" \
+  -H "Authorization: Bearer $admin_access_token" --get \
+  --data-urlencode "userId=$user_id" --data-urlencode 'action=CREATE_TEAM' \
+  --data-urlencode 'limit=10'
+
+curl --fail-with-body --silent --show-error "$base_url/audit-logs/stats" \
+  -H "Authorization: Bearer $admin_access_token" --get \
+  --data-urlencode "userId=$user_id"
 ```
 
-**Response:**
+Manual inserts return `201` and the created row. The literals for `action` are declared in [the enum](../src/audit-logs/enums/audit-action.enum.ts). The API lets a platform administrator supply the subject and metadata. Reserve manual writes for trusted administrative workflows and keep sensitive data out of them.
 
-```json
-{
-  "id": "audit-log-uuid",
-  "userId": "user-uuid",
-  "action": "CREATE_TEAM",
-  "entityType": "Team",
-  "entityId": "team-uuid",
-  "ipAddress": "192.168.1.1",
-  "meta": { ... },
-  "createdAt": "2026-01-05T12:00:00.000Z",
-  "updatedAt": "2026-01-05T12:00:00.000Z"
-}
-```
+## Coverage and delivery
 
----
+Automatic events include successful sign-up, sign-in, and refresh; sign-out handlers; team and project changes; membership changes; and individual document reads and writes. Check the [handler registry](../src/audit-logs/interceptors/audited-handlers.ts) and [auth service](../src/auth/auth.service.ts) for the current coverage. The existence of an action in the enum does not guarantee an automatic event for it.
 
-### 2. Get All Audit Logs (Admin Only)
+Public auth records derive the actor from the completed account or session operation. The interceptor records recognized protected handler outcomes, including some validation and authorization failures after the guard. Requests rejected by the guard and failed public auth attempts have no corresponding automatic event. A recognized event can include a safe actor and entity ID and an IP resolved by the server. Automatic metadata is limited to `outcome` and `httpStatus`. It does not include raw request bodies, credentials, document content, or raw error text.
 
-**GET** `/audit-logs`
-
-Retrieve all audit logs with optional filtering and pagination.
-
-**Headers:**
-
-```
-Authorization: Bearer <access_token>
-```
-
-**Query Parameters:**
-
-- `userId` (optional) - Filter by user ID
-- `action` (optional) - Filter by action type
-- `entityType` (optional) - Filter by entity type (Team, Project, Document, User)
-- `entityId` (optional) - Filter by entity ID
-- `startDate` (optional) - Filter logs from this date (ISO 8601)
-- `endDate` (optional) - Filter logs until this date (ISO 8601)
-- `page` (optional, default: 1) - Page number
-- `limit` (optional, default: 50) - Items per page
-
-**Example Request:**
-
-```
-GET /audit-logs?action=CREATE_TEAM&page=1&limit=20&startDate=2026-01-01T00:00:00.000Z
-```
-
-**Response:**
-
-```json
-{
-  "data": [
-    {
-      "id": "audit-log-uuid",
-      "userId": "user-uuid",
-      "action": "CREATE_TEAM",
-      "entityType": "Team",
-      "entityId": "team-uuid",
-      "ipAddress": "192.168.1.1",
-      "meta": { ... },
-      "createdAt": "2026-01-05T12:00:00.000Z",
-      "updatedAt": "2026-01-05T12:00:00.000Z"
-    }
-  ],
-  "meta": {
-    "total": 100,
-    "page": 1,
-    "limit": 20,
-    "totalPages": 5
-  }
-}
-```
-
----
-
-### 3. Get User's Audit Logs
-
-**GET** `/audit-logs/user/:userId`
-
-Retrieve audit logs for a specific user. Users can view their own logs, admins can view any user's logs.
-
-**Headers:**
-
-```
-Authorization: Bearer <access_token>
-```
-
-**Query Parameters:**
-Same as "Get All Audit Logs" (except userId is in the path)
-
-**Example Request:**
-
-```
-GET /audit-logs/user/user-uuid-123?page=1&limit=50
-```
-
-**Response:**
-Same structure as "Get All Audit Logs"
-
----
-
-### 4. Get Audit Log Statistics (Admin Only)
-
-**GET** `/audit-logs/stats`
-
-Get statistics about audit logs, including total count and breakdown by action type.
-
-**Headers:**
-
-```
-Authorization: Bearer <access_token>
-```
-
-**Query Parameters:**
-
-- `userId` (optional) - Filter statistics by user ID
-- `startDate` (optional) - Filter from this date (ISO 8601)
-- `endDate` (optional) - Filter until this date (ISO 8601)
-
-**Example Request:**
-
-```
-GET /audit-logs/stats?startDate=2026-01-01T00:00:00.000Z&endDate=2026-01-31T23:59:59.999Z
-```
-
-**Response:**
-
-```json
-{
-  "total": 1523,
-  "actionStats": {
-    "SIGN_IN": 342,
-    "CREATE_TEAM": 45,
-    "CREATE_PROJECT": 78,
-    "CREATE_DOCUMENT": 234,
-    "UPDATE_DOCUMENT": 456,
-    "ADD_TEAM_MEMBER": 89,
-    "ADD_PROJECT_MEMBER": 123,
-    "VIEW_DOCUMENT": 156
-  }
-}
-```
-
----
-
-## Automatic Logging
-
-All actions are automatically logged via the `AuditLogInterceptor`. The interceptor:
-
-1. **Captures metadata** including:
-   - User ID from JWT token
-   - Action type (determined from route and HTTP method)
-   - Entity type and ID (extracted from response)
-   - IP address
-   - User agent
-   - Sanitized request body (sensitive fields redacted)
-
-2. **Logs asynchronously** to avoid blocking API responses
-
-3. **Sanitizes sensitive data** - passwords, tokens, and other sensitive fields are redacted as `[REDACTED]`
-
-4. **Handles errors** - Failed requests are also logged with error information
-
-## Access Control
-
-- **Admin/Super Admin**: Can create logs manually, view all logs, and view statistics
-- **Regular Users**: Can only view their own audit logs via `/audit-logs/user/:userId`
-
-## Example Use Cases
-
-### 1. Track User Activity
-
-```bash
-# Get all actions by a specific user in the last 7 days
-GET /audit-logs/user/user-uuid?startDate=2026-01-01T00:00:00.000Z
-```
-
-### 2. Monitor Team Changes
-
-```bash
-# Get all team-related actions
-GET /audit-logs?entityType=Team&page=1&limit=50
-```
-
-### 3. Audit Document Access
-
-```bash
-# Get all document views
-GET /audit-logs?action=VIEW_DOCUMENT&startDate=2026-01-01T00:00:00.000Z
-```
-
-### 4. Security Monitoring
-
-```bash
-# Get login statistics for the month
-GET /audit-logs/stats?startDate=2026-01-01T00:00:00.000Z&endDate=2026-01-31T23:59:59.999Z
-```
-
-### 5. Compliance Reporting
-
-```bash
-# Get all actions for compliance audit
-GET /audit-logs?startDate=2025-01-01T00:00:00.000Z&endDate=2025-12-31T23:59:59.999Z&limit=1000
-```
-
-## Database Schema
-
-```prisma
-model AuditLog {
-  id         String    @id @default(uuid())
-  userId     String
-  action     String
-  entityType String?
-  entityId   String?
-  ipAddress  String?
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
-  meta       Json?
-
-  @@index([userId])
-  @@index([action])
-  @@index([createdAt])
-  @@index([entityType, entityId])
-}
-```
-
-## Notes
-
-- Audit logs are **append-only** - there are no update or delete endpoints
-- All timestamps are in UTC
-- The `meta` field can contain any additional context as JSON
-- Pagination is recommended for large result sets
-- Indexes are optimized for common query patterns
+The application writes events on a best-effort basis outside the business transaction. A write failure leaves the handler result intact, so event history can be incomplete. Earlier rows and manual entries may contain broader caller-supplied metadata. Review access and retention of those records. A use case that needs guaranteed delivery or stronger provenance requires additional design, such as a transactional outbox.

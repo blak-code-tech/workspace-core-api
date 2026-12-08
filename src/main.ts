@@ -1,22 +1,43 @@
+import { Logger, ValidationPipe, VersioningType } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { AppModule } from './app.module';
+import { readHttpConfig } from './config/runtime-config';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { cors: true });
-  app.useGlobalPipes(new ValidationPipe());
-  app.enableVersioning({
-    type: VersioningType.URI,
-  });
-  const config = new DocumentBuilder()
-    .addBearerAuth()
-    .setTitle('Workspace Core API')
-    .setDescription('This project is a production-grade, multi-tenant backend system built with NestJS. It models the core backend architecture of modern SaaS collaboration tools (e.g., Linear, Notion, ClickUp) with a strong emphasis on authentication, authorization, data isolation, and clean system design.')
-    .setVersion('1.0')
-    .build();
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api', app, document);
-  await app.listen(process.env.PORT ?? 3000);
+  const app = await NestFactory.create(AppModule, { abortOnError: false });
+  try {
+    const { port, origins, swagger } = readHttpConfig(process.env);
+    if (origins.length) {
+      app.enableCors({ origin: origins });
+    }
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
+    app.enableVersioning({ type: VersioningType.URI });
+    app.enableShutdownHooks();
+
+    if (swagger) {
+      const config = new DocumentBuilder()
+        .addBearerAuth()
+        .setTitle('Workspace Core API')
+        .setDescription('Teams, projects, documents, and workspace access.')
+        .setVersion('1.0')
+        .build();
+      SwaggerModule.setup('api', app, () =>
+        SwaggerModule.createDocument(app, config),
+      );
+    }
+
+    await app.listen(port, '0.0.0.0');
+  } catch (error) {
+    await app.close();
+    throw error;
+  }
 }
-bootstrap();
+
+void bootstrap().catch((error: unknown) => {
+  Logger.error(
+    error instanceof Error ? error.message : 'Startup failed',
+    'Bootstrap',
+  );
+  process.exitCode = 1;
+});

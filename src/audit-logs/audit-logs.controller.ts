@@ -1,88 +1,67 @@
 import {
-    Controller,
-    Get,
-    Post,
-    Body,
-    Query,
-    Param,
-    UseGuards,
-    Request,
-    ForbiddenException,
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Param,
+  Post,
+  Query,
+  Request,
 } from '@nestjs/common';
+import { ApiBearerAuth } from '@nestjs/swagger';
+import { PlatformRole } from '@prisma/client';
+import type { AuthenticatedPrincipal } from '../auth/auth.service';
 import { AuditLogsService } from './audit-logs.service';
 import { CreateAuditLogDto } from './dto/create-audit-log.dto';
-import { QueryAuditLogsDto } from './dto/query-audit-logs.dto';
-import { AuthGuard } from '../auth/auth.guard';
-import { PlatformRole } from '@prisma/client';
+import {
+  AuditStatsQueryDto,
+  QueryAuditLogsDto,
+} from './dto/query-audit-logs.dto';
 
+type AuditRequest = { user: AuthenticatedPrincipal };
+
+function isAdmin(role: PlatformRole) {
+  return role === PlatformRole.ADMIN || role === PlatformRole.SUPER_ADMIN;
+}
+
+@ApiBearerAuth()
 @Controller('audit-logs')
-@UseGuards(AuthGuard)
 export class AuditLogsController {
-    constructor(private readonly auditLogsService: AuditLogsService) { }
+  constructor(private readonly auditLogsService: AuditLogsService) {}
 
-    /**
-     * Create a new audit log entry (Admin only)
-     * POST /audit-logs
-     */
-    @Post()
-    async create(@Body() createAuditLogDto: CreateAuditLogDto, @Request() req) {
-        // Only admins can manually create audit logs
-        if (req.user.role !== PlatformRole.ADMIN && req.user.role !== PlatformRole.SUPER_ADMIN) {
-            throw new ForbiddenException('Only admins can create audit logs');
-        }
-        return this.auditLogsService.create(createAuditLogDto);
+  @Post()
+  create(@Body() data: CreateAuditLogDto, @Request() req: AuditRequest) {
+    if (!isAdmin(req.user.role)) {
+      throw new ForbiddenException('Only admins can create audit logs');
     }
+    return this.auditLogsService.create(data);
+  }
 
-    /**
-     * Get all audit logs with filters (Admin only)
-     * GET /audit-logs?userId=xxx&action=xxx&startDate=xxx&endDate=xxx&cursor=xxx&limit=50
-     */
-    @Get()
-    async findAll(@Query() queryDto: QueryAuditLogsDto, @Request() req) {
-        // Only admins can view all audit logs
-        if (req.user.role !== PlatformRole.ADMIN && req.user.role !== PlatformRole.SUPER_ADMIN) {
-            throw new ForbiddenException('Only admins can view all audit logs');
-        }
-        return this.auditLogsService.findAll(queryDto);
+  @Get()
+  findAll(@Query() query: QueryAuditLogsDto, @Request() req: AuditRequest) {
+    if (!isAdmin(req.user.role)) {
+      throw new ForbiddenException('Only admins can view all audit logs');
     }
+    return this.auditLogsService.findAll(query);
+  }
 
-    /**
-     * Get audit logs for a specific user
-     * GET /audit-logs/user/:userId
-     * Users can see their own logs, admins can see all
-     */
-    @Get('user/:userId')
-    async findByUser(
-        @Param('userId') userId: string,
-        @Query() queryDto: QueryAuditLogsDto,
-        @Request() req,
-    ) {
-        // Users can only view their own logs, admins can view any user's logs
-        if (
-            req.user.sub !== userId &&
-            req.user.role !== PlatformRole.ADMIN &&
-            req.user.role !== PlatformRole.SUPER_ADMIN
-        ) {
-            throw new ForbiddenException('You can only view your own audit logs');
-        }
-        return this.auditLogsService.findByUser(userId, queryDto);
+  @Get('user/:userId')
+  findByUser(
+    @Param('userId') userId: string,
+    @Query() query: QueryAuditLogsDto,
+    @Request() req: AuditRequest,
+  ) {
+    if (req.user.sub !== userId && !isAdmin(req.user.role)) {
+      throw new ForbiddenException('You can only view your own audit logs');
     }
+    return this.auditLogsService.findByUser(userId, query);
+  }
 
-    /**
-     * Get audit log statistics (Admin only)
-     * GET /audit-logs/stats?userId=xxx&startDate=xxx&endDate=xxx
-     */
-    @Get('stats')
-    async getStats(
-        @Query('userId') userId?: string,
-        @Query('startDate') startDate?: string,
-        @Query('endDate') endDate?: string,
-        @Request() req?,
-    ) {
-        // Only admins can view statistics
-        if (req.user.role !== PlatformRole.ADMIN && req.user.role !== PlatformRole.SUPER_ADMIN) {
-            throw new ForbiddenException('Only admins can view audit log statistics');
-        }
-        return this.auditLogsService.getStats(userId, startDate, endDate);
+  @Get('stats')
+  getStats(@Query() query: AuditStatsQueryDto, @Request() req: AuditRequest) {
+    if (!isAdmin(req.user.role)) {
+      throw new ForbiddenException('Only admins can view audit log statistics');
     }
+    return this.auditLogsService.getStats(query);
+  }
 }

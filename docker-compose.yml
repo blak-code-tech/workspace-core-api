@@ -5,7 +5,7 @@ services:
     container_name: workspace-core-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: workspace_user
       POSTGRES_PASSWORD: workspace_password

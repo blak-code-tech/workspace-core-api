@@ -1,61 +1,136 @@
 import { BadRequestException } from '@nestjs/common';
-import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, PaginatedResponse } from './pagination.types';
+import {
+  DEFAULT_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+  type PaginatedResponse,
+} from './pagination.types';
 
-export class PaginationHelper {
-    /**
-     * Encode a cursor from an ID
-     */
-    static encodeCursor(id: string): string {
-        return Buffer.from(id).toString('base64');
+type PagePosition = { createdAt: Date; id: string };
+type Comparison = { lt: Date } | { gt: Date };
+type IdComparison = { lt: string } | { gt: string };
+type PageFilter = {
+  id?: string;
+  OR?: ({ createdAt: Comparison } | { createdAt: Date; id: IdComparison })[];
+};
+type Sort = 'asc' | 'desc';
+type PageQuery = {
+  filter: PageFilter;
+  orderBy: [{ createdAt: Sort }, { id: Sort }];
+  take: number;
+};
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function invalidCursor(): BadRequestException {
+  return new BadRequestException(
+    'Invalid cursor. Restart pagination from the first page.',
+  );
+}
+
+function decodeCursor(cursor: string): PagePosition | string {
+  if (typeof cursor !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(cursor)) {
+    throw invalidCursor();
+  }
+  const bytes = Buffer.from(cursor, 'base64url');
+  if (bytes.toString('base64url') !== cursor) {
+    throw invalidCursor();
+  }
+
+  const decoded = bytes.toString('utf8');
+  // The previous format was standard Base64 of the 36-character UUID.
+  // Canonical UUIDs encode without padding or standard-Base64-only characters.
+  if (uuid.test(decoded)) {
+    return decoded;
+  }
+
+  const [version, timestamp, id, ...extra] = decoded.split('|');
+  if (
+    version !== '1' ||
+    !uuid.test(id) ||
+    extra.length ||
+    !/^\d{4}-/.test(timestamp) ||
+    timestamp.startsWith('0000-')
+  ) {
+    throw invalidCursor();
+  }
+  const createdAt = new Date(timestamp);
+  if (
+    !Number.isFinite(createdAt.getTime()) ||
+    createdAt.toISOString() !== timestamp
+  ) {
+    throw invalidCursor();
+  }
+
+  return { createdAt, id };
+}
+
+function encodeCursor(position: PagePosition): string {
+  const { createdAt, id } = position;
+  return Buffer.from(`1|${createdAt.toISOString()}|${id}`).toString(
+    'base64url',
+  );
+}
+
+function relativeTo(position: PagePosition, ascending: boolean): PageFilter {
+  const { createdAt, id } = position;
+  return {
+    OR: [
+      { createdAt: ascending ? { gt: createdAt } : { lt: createdAt } },
+      { createdAt, id: ascending ? { gt: id } : { lt: id } },
+    ],
+  };
+}
+
+export async function paginate<T extends PagePosition>(
+  query: (args: PageQuery) => Promise<T[]>,
+  cursor?: string,
+  limit = DEFAULT_PAGE_SIZE,
+  direction: 'forward' | 'backward' = 'forward',
+): Promise<PaginatedResponse<T>> {
+  const pageSize = Math.min(limit, MAX_PAGE_SIZE);
+  const backward = direction === 'backward';
+  const sort = backward ? 'asc' : 'desc';
+  const orderBy: PageQuery['orderBy'] = [{ createdAt: sort }, { id: sort }];
+  let anchor = cursor === undefined ? undefined : decodeCursor(cursor);
+  if (typeof anchor === 'string') {
+    const [record] = await query({ filter: { id: anchor }, orderBy, take: 1 });
+    if (!record) {
+      throw invalidCursor();
     }
+    anchor = record;
+  }
 
-    /**
-     * Decode a cursor to get the ID
-     */
-    static decodeCursor(cursor: string): string {
-        try {
-            return Buffer.from(cursor, 'base64').toString('utf-8');
-        } catch (error) {
-            throw new BadRequestException('Invalid cursor format');
-        }
-    }
+  const rows = await query({
+    filter: anchor ? relativeTo(anchor, backward) : {},
+    orderBy,
+    take: pageSize + 1,
+  });
+  const hasMore = rows.length > pageSize;
+  const data = rows.slice(0, pageSize);
+  if (backward) {
+    data.reverse();
+  }
 
-    /**
-     * Validate and normalize the limit parameter
-     */
-    static normalizeLimit(limit?: number): number {
-        if (!limit || limit < 1) {
-            return DEFAULT_PAGE_SIZE;
-        }
-        return Math.min(limit, MAX_PAGE_SIZE);
-    }
+  const first = data[0];
+  const last = data.at(-1);
+  const oppositeEdge = backward ? last : first;
+  let hasOppositePage = false;
+  if (anchor && oppositeEdge) {
+    const oppositeSort = backward ? 'desc' : 'asc';
+    const matches = await query({
+      filter: relativeTo(oppositeEdge, !backward),
+      orderBy: [{ createdAt: oppositeSort }, { id: oppositeSort }],
+      take: 1,
+    });
+    hasOppositePage = matches.length > 0;
+  }
 
-    /**
-     * Build a paginated response
-     * @param items - Array of items (should include one extra item to check for next page)
-     * @param limit - The requested limit
-     * @param totalCount - Optional total count of all items
-     */
-    static buildPaginatedResponse<T extends { id: string }>(
-        items: T[],
-        limit: number,
-        totalCount?: number,
-    ): PaginatedResponse<T> {
-        const hasNextPage = items.length > limit;
-        const data = hasNextPage ? items.slice(0, limit) : items;
-
-        const startCursor = data.length > 0 ? this.encodeCursor(data[0].id) : null;
-        const endCursor = data.length > 0 ? this.encodeCursor(data[data.length - 1].id) : null;
-
-        return {
-            data,
-            pageInfo: {
-                hasNextPage,
-                hasPreviousPage: false, // Can be enhanced for bidirectional pagination
-                startCursor,
-                endCursor,
-                totalCount,
-            },
-        };
-    }
+  return {
+    data,
+    pageInfo: {
+      hasNextPage: backward ? hasOppositePage : hasMore,
+      hasPreviousPage: backward ? hasMore : hasOppositePage,
+      startCursor: first ? encodeCursor(first) : null,
+      endCursor: last ? encodeCursor(last) : null,
+    },
+  };
 }

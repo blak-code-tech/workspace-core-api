@@ -1,217 +1,290 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
-import { UsersService } from '../users/users.service';
+import { HttpStatus, Injectable, UnauthorizedException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import type { User } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
-import { SignUpDto } from './dto/sign-up.dto';
-import { jwtConstants } from './constants';
-import { User } from '@prisma/client';
+import { createHash, randomUUID } from 'node:crypto';
+import { AuditLogsService } from '../audit-logs/audit-logs.service';
+import { AuditAction } from '../audit-logs/enums/audit-action.enum';
 import { PrismaService } from '../prisma/prisma.service';
+import { UsersService } from '../users/users.service';
+import { loadAuthKeys } from './auth.config';
+import { SignUpDto } from './dto/sign-up.dto';
+
+const JWT_ISSUER = 'workspace-core-api';
+const JWT_AUDIENCE = {
+  access: 'workspace-core-api:access',
+  refresh: 'workspace-core-api:refresh',
+};
+const ACCESS_TTL_SECONDS = 15 * 60;
+const REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+type TokenUse = keyof typeof JWT_AUDIENCE;
+type PublicAuthAction =
+  | AuditAction.SIGN_IN
+  | AuditAction.SIGN_UP
+  | AuditAction.REFRESH_TOKEN;
+type UserPrincipal = Pick<User, 'role' | 'email' | 'firstName' | 'lastName'>;
+type SessionClaims = {
+  sub: string;
+  sid: string;
+  jti: string;
+  token_use: TokenUse;
+  iat: number;
+  exp: number;
+};
+
+export type AuthenticatedPrincipal = UserPrincipal &
+  Pick<SessionClaims, 'sub' | 'sid' | 'iat' | 'exp'>;
 
 @Injectable()
 export class AuthService {
-    constructor(
-        private usersService: UsersService,
-        private jwtService: JwtService,
-        private prisma: PrismaService,
-    ) { }
+  private readonly keys: ReturnType<typeof loadAuthKeys>;
 
-    async signIn(
-        email: string,
-        password: string,
-        userAgent?: string,
-        ipAddress?: string,
-    ): Promise<{ access_token: string; refresh_token: string }> {
-        const user = await this.usersService.findOne(email);
+  constructor(
+    private readonly usersService: UsersService,
+    private readonly jwtService: JwtService,
+    private readonly prisma: PrismaService,
+    private readonly auditLogs: AuditLogsService,
+    config: ConfigService,
+  ) {
+    this.keys = loadAuthKeys(config);
+  }
 
-        if (!user) {
-            throw new UnauthorizedException('Invalid credentials');
-        }
+  async signIn(
+    email: string,
+    password: string,
+    userAgent?: string,
+    ipAddress?: string,
+  ) {
+    const user = await this.usersService.findOne(email);
 
-        // passwords are hashed using bcrypt so we need to hash the incoming password to match
-        const isPasswordMatch = await bcrypt.compare(password, user.password);
-
-        if (!isPasswordMatch) {
-            throw new UnauthorizedException('Invalid credentials');
-        }
-
-        return this.getTokens(user, userAgent, ipAddress);
+    if (
+      !user ||
+      user.deletedAt ||
+      !(await bcrypt.compare(password, user.password))
+    ) {
+      throw new UnauthorizedException('Invalid credentials');
     }
 
-    async refreshToken(
-        refresh_token: string,
-        userAgent?: string,
-        ipAddress?: string,
-    ): Promise<{ access_token: string; refresh_token: string }> {
-        // Verify token signature
-        const decodedToken = await this.verifyToken(refresh_token);
-        if (!decodedToken) {
-            throw new UnauthorizedException('Invalid refresh token');
-        }
+    const tokens = await this.createSession(user, userAgent, ipAddress);
+    await this.recordAuthSuccess(AuditAction.SIGN_IN, user.id, ipAddress);
+    return tokens;
+  }
 
-        // Hash the token to look it up in database
-        const hashedToken = await this.hashToken(refresh_token);
+  async signUp(signUpDto: SignUpDto, userAgent?: string, ipAddress?: string) {
+    const user = await this.usersService.create(signUpDto);
+    const tokens = await this.createSession(user, userAgent, ipAddress);
+    await this.recordAuthSuccess(AuditAction.SIGN_UP, user.id, ipAddress);
+    return tokens;
+  }
 
-        // Check if token exists and is not revoked
-        const storedToken = await this.prisma.refreshToken.findUnique({
-            where: { token: hashedToken },
-        });
+  async refreshToken(token: string, userAgent?: string, ipAddress?: string) {
+    const { sub, sid } = await this.verifyToken(token, 'refresh');
+    const user = await this.prisma.user.findUnique({
+      where: { id: sub, deletedAt: null },
+      select: {
+        id: true,
+        role: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+      },
+    });
 
-        if (!storedToken) {
-            throw new UnauthorizedException('Refresh token not found');
-        }
-
-        if (storedToken.revokedAt) {
-            throw new UnauthorizedException('Refresh token has been revoked');
-        }
-
-        if (new Date() > storedToken.expiresAt) {
-            throw new UnauthorizedException('Refresh token has expired');
-        }
-
-        // Get user
-        const user = await this.usersService.findOne(decodedToken.email);
-        if (!user) {
-            throw new UnauthorizedException('User not found');
-        }
-
-        // Revoke old refresh token (token rotation)
-        await this.prisma.refreshToken.update({
-            where: { id: storedToken.id },
-            data: { revokedAt: new Date() },
-        });
-
-        // Issue new tokens
-        return this.getTokens(user, userAgent, ipAddress);
+    if (!user) {
+      throw new UnauthorizedException('Invalid refresh token');
     }
 
-    async signUp(
-        signUpDto: SignUpDto,
-        userAgent?: string,
-        ipAddress?: string,
-    ): Promise<{ access_token: string; refresh_token: string }> {
-        const user = await this.usersService.create(signUpDto);
-        return this.getTokens(user, userAgent, ipAddress);
+    const { tokens, expiresAt } = await this.issueTokens(user, sid);
+    // Replacing the digest in one conditional update makes a refresh token single-use.
+    const { count } = await this.prisma.refreshToken.updateMany({
+      where: {
+        id: sid,
+        userId: sub,
+        tokenDigest: this.digestToken(token),
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+        user: { deletedAt: null },
+      },
+      data: {
+        tokenDigest: this.digestToken(tokens.refresh_token),
+        expiresAt,
+        userAgent,
+        ipAddress,
+      },
+    });
+
+    if (count !== 1) {
+      throw new UnauthorizedException('Invalid refresh token');
     }
 
-    async logout(refreshToken: string): Promise<{ message: string }> {
-        // Hash the token to look it up
-        const hashedToken = await this.hashToken(refreshToken);
+    await this.recordAuthSuccess(AuditAction.REFRESH_TOKEN, user.id, ipAddress);
+    return tokens;
+  }
 
-        // Find and revoke the token
-        const storedToken = await this.prisma.refreshToken.findUnique({
-            where: { token: hashedToken },
-        });
-
-        if (!storedToken) {
-            throw new UnauthorizedException('Refresh token not found');
-        }
-
-        if (storedToken.revokedAt) {
-            return { message: 'Already logged out' };
-        }
-
-        // Revoke the token
-        await this.prisma.refreshToken.update({
-            where: { id: storedToken.id },
-            data: { revokedAt: new Date() },
-        });
-
-        return { message: 'Logged out successfully' };
+  async logout(principal: AuthenticatedPrincipal, refreshToken: string) {
+    const { sub, sid } = await this.verifyToken(refreshToken, 'refresh');
+    if (sub !== principal.sub || sid !== principal.sid) {
+      throw new UnauthorizedException('Invalid refresh token');
     }
 
-    async logoutAll(userId: string): Promise<{ message: string; count: number }> {
-        // Revoke all active refresh tokens for the user
-        const result = await this.prisma.refreshToken.updateMany({
-            where: {
-                userId,
-                revokedAt: null, // Only revoke active tokens
-            },
-            data: {
-                revokedAt: new Date(),
-            },
-        });
+    // The stable session ID lets logout revoke the device even during rotation.
+    const { count } = await this.prisma.refreshToken.updateMany({
+      where: { id: sid, userId: sub, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
 
-        return {
-            message: 'Logged out from all devices',
-            count: result.count,
-        };
+    return {
+      message: count === 1 ? 'Logged out successfully' : 'Already logged out',
+    };
+  }
+
+  async logoutAll(userId: string) {
+    const now = new Date();
+    const { count } = await this.prisma.refreshToken.updateMany({
+      where: { userId, revokedAt: null, expiresAt: { gt: now } },
+      data: { revokedAt: now },
+    });
+
+    return { message: 'Logged out from all devices', count };
+  }
+
+  async authenticateAccessToken(
+    token: string,
+  ): Promise<AuthenticatedPrincipal> {
+    const { sub, sid, iat, exp } = await this.verifyToken(token, 'access');
+    const user = await this.prisma.user.findUnique({
+      where: {
+        id: sub,
+        deletedAt: null,
+        refreshTokens: {
+          some: {
+            id: sid,
+            revokedAt: null,
+            expiresAt: { gt: new Date() },
+          },
+        },
+      },
+      select: { role: true, email: true, firstName: true, lastName: true },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException();
     }
 
-    async verifyToken(token: string): Promise<{
-        sub: string;
-        role: string;
-        email: string;
-        firstName: string;
-        lastName: string;
-    }> {
-        return await this.jwtService.verifyAsync(token, {
-            secret: jwtConstants.secret,
-        });
+    return { sub, sid, iat, exp, ...user };
+  }
+
+  private recordAuthSuccess(
+    action: PublicAuthAction,
+    userId: string,
+    ipAddress?: string,
+  ) {
+    return this.auditLogs.recordAutomatic({
+      action,
+      userId,
+      ipAddress,
+      meta: {
+        outcome: 'success',
+        httpStatus:
+          action === AuditAction.SIGN_UP ? HttpStatus.CREATED : HttpStatus.OK,
+      },
+    });
+  }
+
+  private async createSession(
+    user: User,
+    userAgent?: string,
+    ipAddress?: string,
+  ) {
+    const id = randomUUID();
+    const { tokens, expiresAt } = await this.issueTokens(user, id);
+
+    await this.prisma.refreshToken.create({
+      data: {
+        id,
+        userId: user.id,
+        tokenDigest: this.digestToken(tokens.refresh_token),
+        expiresAt,
+        userAgent,
+        ipAddress,
+      },
+    });
+
+    return tokens;
+  }
+
+  private async issueTokens(user: UserPrincipal & { id: string }, sid: string) {
+    const { id, role, email, firstName, lastName } = user;
+    const iat = Math.floor(Date.now() / 1000);
+    const [access_token, refresh_token] = await Promise.all([
+      this.signToken(
+        { sub: id, sid, iat, role, email, firstName, lastName },
+        'access',
+        ACCESS_TTL_SECONDS,
+      ),
+      this.signToken({ sub: id, sid, iat }, 'refresh', REFRESH_TTL_SECONDS),
+    ]);
+
+    return {
+      tokens: { access_token, refresh_token },
+      expiresAt: new Date((iat + REFRESH_TTL_SECONDS) * 1000),
+    };
+  }
+
+  private signToken(
+    claims: Pick<SessionClaims, 'sub' | 'sid' | 'iat'> & Partial<UserPrincipal>,
+    use: TokenUse,
+    expiresIn: number,
+  ) {
+    return this.jwtService.signAsync(
+      { ...claims, token_use: use },
+      {
+        secret: this.keys[use],
+        algorithm: 'HS256',
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE[use],
+        jwtid: randomUUID(),
+        expiresIn,
+      },
+    );
+  }
+
+  private async verifyToken(
+    token: string,
+    use: TokenUse,
+  ): Promise<SessionClaims> {
+    let claims: SessionClaims;
+    try {
+      claims = await this.jwtService.verifyAsync<SessionClaims>(token, {
+        secret: this.keys[use],
+        algorithms: ['HS256'],
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE[use],
+      });
+    } catch {
+      throw new UnauthorizedException(`Invalid ${use} token`);
     }
 
-    private async getTokens(
-        user: User,
-        userAgent?: string,
-        ipAddress?: string,
-    ): Promise<{ access_token: string; refresh_token: string }> {
-        const access_token = await this.jwtService.signAsync(
-            {
-                sub: user.id,
-                role: user.role,
-                email: user.email,
-                firstName: user.firstName,
-                lastName: user.lastName,
-            },
-            { expiresIn: '15m' },
-        );
-
-        const refresh_token = await this.jwtService.signAsync(
-            {
-                sub: user.id,
-                role: user.role,
-                email: user.email,
-                firstName: user.firstName,
-                lastName: user.lastName,
-            },
-            { expiresIn: '7d' },
-        );
-
-        // Store refresh token in database
-        await this.storeRefreshToken(
-            user.id,
-            refresh_token,
-            userAgent,
-            ipAddress,
-        );
-
-        return { access_token, refresh_token };
+    if (
+      claims.token_use !== use ||
+      typeof claims.sub !== 'string' ||
+      !claims.sub ||
+      typeof claims.sid !== 'string' ||
+      !claims.sid ||
+      typeof claims.jti !== 'string' ||
+      !claims.jti ||
+      !Number.isSafeInteger(claims.iat) ||
+      !Number.isSafeInteger(claims.exp)
+    ) {
+      throw new UnauthorizedException(`Invalid ${use} token`);
     }
 
-    private async storeRefreshToken(
-        userId: string,
-        token: string,
-        userAgent?: string,
-        ipAddress?: string,
-    ): Promise<void> {
-        // Hash the token before storing
-        const hashedToken = await this.hashToken(token);
+    return claims;
+  }
 
-        // Calculate expiration (7 days from now)
-        const expiresAt = new Date();
-        expiresAt.setDate(expiresAt.getDate() + 7);
-
-        await this.prisma.refreshToken.create({
-            data: {
-                userId,
-                token: hashedToken,
-                expiresAt,
-                userAgent,
-                ipAddress,
-            },
-        });
-    }
-
-    private async hashToken(token: string): Promise<string> {
-        return bcrypt.hash(token, 10);
-    }
+  private digestToken(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
 }

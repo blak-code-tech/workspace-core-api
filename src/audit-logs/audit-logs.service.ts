@@ -1,115 +1,120 @@
-import { Injectable } from '@nestjs/common';
-import { PrismaService } from 'src/prisma/prisma.service';
+import { Injectable, Logger } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { isIP } from 'node:net';
+import { paginate } from '../common/pagination/pagination.helper';
+import { PrismaService } from '../prisma/prisma.service';
 import { CreateAuditLogDto } from './dto/create-audit-log.dto';
-import { QueryAuditLogsDto } from './dto/query-audit-logs.dto';
+import {
+  type AuditStatsQueryDto,
+  QueryAuditLogsDto,
+} from './dto/query-audit-logs.dto';
 import { AuditAction } from './enums/audit-action.enum';
-import { PaginationHelper } from 'src/common/pagination/pagination.helper';
-import { PaginatedResponse } from 'src/common/pagination/pagination.types';
+
+export type AutomaticAuditEvent = Omit<CreateAuditLogDto, 'meta'> & {
+  meta: { outcome: 'success' | 'failure'; httpStatus: number };
+};
+
+function auditFilter(query: AuditStatsQueryDto): Prisma.AuditLogWhereInput {
+  const { userId, startDate, endDate } = query;
+  return {
+    userId,
+    createdAt:
+      startDate || endDate
+        ? {
+            gte: startDate ? new Date(startDate) : undefined,
+            lte: endDate ? new Date(endDate) : undefined,
+          }
+        : undefined,
+  };
+}
 
 @Injectable()
 export class AuditLogsService {
-    constructor(private prismaService: PrismaService) { }
+  private readonly logger = new Logger(AuditLogsService.name);
 
-    /**
-     * Create a new audit log entry
-     */
-    async create(createAuditLogDto: CreateAuditLogDto) {
-        return this.prismaService.auditLog.create({
-            data: {
-                userId: createAuditLogDto.userId,
-                action: createAuditLogDto.action,
-                entityType: createAuditLogDto.entityType,
-                entityId: createAuditLogDto.entityId,
-                ipAddress: createAuditLogDto.ipAddress,
-                meta: createAuditLogDto.meta,
-            },
-        });
+  constructor(private readonly prismaService: PrismaService) {}
+
+  create({
+    userId,
+    action,
+    entityType,
+    entityId,
+    ipAddress,
+    meta,
+  }: CreateAuditLogDto) {
+    return this.prismaService.auditLog.create({
+      data: { userId, action, entityType, entityId, ipAddress, meta },
+    });
+  }
+
+  async recordAutomatic(event: AutomaticAuditEvent): Promise<void> {
+    const { action, userId, entityType, entityId, ipAddress, meta } = event;
+    try {
+      await this.create({
+        action,
+        userId,
+        entityType,
+        entityId,
+        ipAddress: ipAddress && isIP(ipAddress) ? ipAddress : undefined,
+        meta: { outcome: meta.outcome, httpStatus: meta.httpStatus },
+      });
+    } catch {
+      this.logger.warn(`Could not write automatic audit event ${action}`);
     }
+  }
 
-    /**
-     * Get all audit logs with filtering and cursor-based pagination
-     */
-    async findAll(queryDto: QueryAuditLogsDto): Promise<PaginatedResponse<any>> {
-        const { userId, action, entityType, entityId, startDate, endDate, cursor, limit = 50 } = queryDto;
+  findAll(query: QueryAuditLogsDto) {
+    const {
+      action,
+      entityType,
+      entityId,
+      cursor,
+      direction,
+      limit = 50,
+    } = query;
+    const where: Prisma.AuditLogWhereInput = {
+      ...auditFilter(query),
+      action,
+      entityType,
+      entityId,
+    };
 
-        const normalizedLimit = PaginationHelper.normalizeLimit(limit);
+    return paginate(
+      ({ filter, orderBy, take }) =>
+        this.prismaService.auditLog.findMany({
+          where: { AND: [where, filter] },
+          orderBy,
+          take,
+        }),
+      cursor,
+      limit,
+      direction,
+    );
+  }
 
-        const where: any = {};
+  findByUser(userId: string, queryDto: QueryAuditLogsDto) {
+    return this.findAll({ ...queryDto, userId });
+  }
 
-        if (userId) where.userId = userId;
-        if (action) where.action = action;
-        if (entityType) where.entityType = entityType;
-        if (entityId) where.entityId = entityId;
+  findByAction(action: AuditAction, queryDto: QueryAuditLogsDto) {
+    return this.findAll({ ...queryDto, action });
+  }
 
-        if (startDate || endDate) {
-            where.createdAt = {};
-            if (startDate) where.createdAt.gte = new Date(startDate);
-            if (endDate) where.createdAt.lte = new Date(endDate);
-        }
+  async getStats(query: AuditStatsQueryDto) {
+    const where = auditFilter(query);
+    const [total, actionCounts] = await Promise.all([
+      this.prismaService.auditLog.count({ where }),
+      this.prismaService.auditLog.groupBy({
+        by: ['action'],
+        where,
+        _count: { action: true },
+      }),
+    ]);
 
-        if (cursor) {
-            where.id = { lt: PaginationHelper.decodeCursor(cursor) };
-        }
+    const actionStats = Object.fromEntries(
+      actionCounts.map(({ action, _count }) => [action, _count.action]),
+    );
 
-        const logs = await this.prismaService.auditLog.findMany({
-            where,
-            orderBy: [
-                { createdAt: 'desc' },
-                { id: 'desc' },
-            ],
-            take: normalizedLimit + 1,
-        });
-
-        return PaginationHelper.buildPaginatedResponse(logs, normalizedLimit);
-    }
-
-    /**
-     * Get audit logs for a specific user with cursor-based pagination
-     */
-    async findByUser(userId: string, queryDto: QueryAuditLogsDto): Promise<PaginatedResponse<any>> {
-        return this.findAll({ ...queryDto, userId });
-    }
-
-    /**
-     * Get audit logs for a specific action
-     */
-    async findByAction(action: AuditAction, queryDto: QueryAuditLogsDto) {
-        return this.findAll({ ...queryDto, action });
-    }
-
-    /**
-     * Get statistics about audit logs
-     */
-    async getStats(userId?: string, startDate?: string, endDate?: string) {
-        const where: any = {};
-
-        if (userId) where.userId = userId;
-
-        if (startDate || endDate) {
-            where.createdAt = {};
-            if (startDate) where.createdAt.gte = new Date(startDate);
-            if (endDate) where.createdAt.lte = new Date(endDate);
-        }
-
-        const [total, actionCounts] = await Promise.all([
-            this.prismaService.auditLog.count({ where }),
-            this.prismaService.auditLog.groupBy({
-                by: ['action'],
-                where,
-                _count: {
-                    action: true,
-                },
-            }),
-        ]);
-
-        const actionStats = actionCounts.reduce((acc, curr) => {
-            acc[curr.action] = curr._count.action;
-            return acc;
-        }, {} as Record<string, number>);
-
-        return {
-            total,
-            actionStats,
-        };
-    }
+    return { total, actionStats };
+  }
 }
