@@ -1,21 +1,36 @@
-
 import { Controller, Get } from '@nestjs/common';
-import { HealthCheckService, HttpHealthIndicator, HealthCheck } from '@nestjs/terminus';
-import { Public } from 'src/auth/decorators/public.decorator';
+import {
+  HealthCheck,
+  HealthCheckService,
+  HealthIndicatorService,
+} from '@nestjs/terminus';
+import { Public } from '../auth/decorators/public.decorator';
+import { DatabaseHealthIndicator } from './database-health.indicator';
 
+@Public()
 @Controller('health')
 export class HealthController {
-    constructor(
-        private health: HealthCheckService,
-        private http: HttpHealthIndicator,
-    ) { }
+  constructor(
+    private readonly health: HealthCheckService,
+    private readonly indicators: HealthIndicatorService,
+    private readonly database: DatabaseHealthIndicator,
+  ) {}
 
-    @Public()
-    @Get()
-    @HealthCheck()
-    check() {
-        return this.health.check([
-            () => this.http.pingCheck('nestjs-docs', 'https://docs.nestjs.com'),
-        ]);
-    }
+  @Get('live')
+  @HealthCheck()
+  liveness() {
+    return this.health.check([() => this.indicators.check('process').up()]);
+  }
+
+  @Get()
+  @HealthCheck()
+  check() {
+    return this.readiness();
+  }
+
+  @Get('ready')
+  @HealthCheck()
+  readiness() {
+    return this.health.check([() => this.database.check()]);
+  }
 }

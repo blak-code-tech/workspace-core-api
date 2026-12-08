@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, otoo/workspace-core-api-preview]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build and verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgresql://workspace_ci:workspace_ci@127.0.0.1:5432/workspace_ci_test
+      TEST_DATABASE_URL: postgresql://workspace_ci:workspace_ci@127.0.0.1:5432/workspace_ci_test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: workspace_ci_test
+          POSTGRES_USER: workspace_ci
+          POSTGRES_PASSWORD: workspace_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U workspace_ci -d workspace_ci_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          cache: pnpm
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate Prisma schema
+        run: pnpm exec prisma validate
+
+      - name: Generate Prisma Client and build NestJS
+        id: build
+        run: pnpm build
+
+      - name: Apply migrations to disposable PostgreSQL
+        id: migrate
+        run: pnpm exec prisma migrate deploy
+
+      - name: Smoke-test production startup
+        shell: bash
+        env:
+          NODE_ENV: production
+          PORT: '3800'
+        run: |
+          export JWT_ACCESS_SECRET="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+          export JWT_REFRESH_SECRET="$(node -p "require('node:crypto').randomBytes(32).toString('base64url')")"
+          log="$RUNNER_TEMP/workspace-core-api.log"
+          timeout 45s pnpm start:prod > "$log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 2 "http://127.0.0.1:$PORT/health/ready" > /dev/null; then
+              curl --fail --silent --show-error --max-time 2 "http://127.0.0.1:$PORT/health/live" > /dev/null
+              exit 0
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          cat "$log"
+          exit 1
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm test --ci --runInBand
+
+      - name: End-to-end tests
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
+        run: pnpm test:e2e --ci
+
+      - name: Lint without fixing
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm lint
