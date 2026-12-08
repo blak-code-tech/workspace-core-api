@@ -78,5 +78,6 @@ Both requests return `201`. With their own access token, the new project member 
 - `401` indicates missing or invalid credentials on a protected route.
 - `403` indicates that the resource is accessible but the operation requires a different role.
 - `404` is used for missing, soft-deleted, or inaccessible resources. A document with a mismatched project ID also returns `404`.
+- `409` can indicate a write conflict after bounded retries. Refresh the membership state before retrying a conflicting request.
 
 Platform roles are separate from workspace grants. Public sign-up always assigns platform `USER`. Platform `ADMIN` and `SUPER_ADMIN` can use privileged [audit endpoints](AUDIT_LOGS.md). Platform `MANAGER` has the same audit access as `USER`. Use a trusted administrative process if your application needs to provision platform administrators.

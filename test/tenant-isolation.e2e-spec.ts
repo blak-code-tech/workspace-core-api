@@ -460,10 +460,10 @@ describe('Tenant authorization (e2e)', () => {
     const projectId = await createProject(owner, teamId);
     const teamMemberId = await addTeamMember(owner, teamId, member);
 
-    const [, grant] = await Promise.all([
-      call(owner, 'delete', '/teams/remove-member')
-        .send({ teamMemberId })
-        .expect(204),
+    const removeMember = () =>
+      call(owner, 'delete', '/teams/remove-member').send({ teamMemberId });
+    const [removal, grant] = await Promise.all([
+      removeMember(),
       call(owner, 'post', '/projects/add-member').send({
         projectId,
         userId: member.id,
@@ -471,7 +471,22 @@ describe('Tenant authorization (e2e)', () => {
       }),
     ]);
 
-    expect([201, 400]).toContain(grant.status);
+    const retryableConflict = 'Concurrent tenant update. Please retry.';
+    expect([201, 400, 409]).toContain(grant.status);
+    if (grant.status === 400) {
+      expect(grant.body).toMatchObject({
+        message: 'User is not an active member of the team',
+      });
+    }
+    if (grant.status === 409) {
+      expect(grant.body).toMatchObject({ message: retryableConflict });
+    }
+
+    expect([204, 409]).toContain(removal.status);
+    if (removal.status === 409) {
+      expect(removal.body).toMatchObject({ message: retryableConflict });
+      await removeMember().expect(204);
+    }
     expect(
       await prisma.projectMember.findUnique({
         where: { userId_projectId: { userId: member.id, projectId } },
